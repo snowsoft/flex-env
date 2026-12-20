@@ -65,19 +65,30 @@ class Env
      */
     public function set($key, $value, $linebreak = false)
     {
-        $oldValue = $this->get($key);
-
-        if (!preg_match('/\d/', $value) || preg_match('/=/', $value)) {
-            $value = "\"$value\"";
+        $key = trim((string) $key);
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $key)) {
+            throw new \InvalidArgumentException("Invalid .env key name: {$key}");
         }
 
-        $new = $linebreak ? "\n$key=$value" : "$key=$value";
+        // Prevent .env newline/null-byte injection
+        $cleanValue = str_replace(["\r", "\n", "\0"], '', (string) $value);
+        $oldValue = $this->get($key);
+
+        if ($cleanValue === '' || preg_match('/[\s#="\']/', $cleanValue) || !preg_match('/^\d+$/', $cleanValue)) {
+            $escaped = str_replace(['\\', '"'], ['\\\\', '\\"'], $cleanValue);
+            $formatted = "\"{$escaped}\"";
+        } else {
+            $formatted = $cleanValue;
+        }
+
+        $new = $linebreak ? "\n$key=$formatted" : "$key=$formatted";
 
         if (!is_null($oldValue)) {
             return $this->replaceInFile("$key=$oldValue", $new);
         }
 
-        file_put_contents($this->getPath(), "\n$new", FILE_APPEND);
+        file_put_contents($this->getPath(), "\n$new", FILE_APPEND | LOCK_EX);
+        $this->previous = (string) file_get_contents($this->getPath());
 
         return $this;
     }
@@ -137,7 +148,7 @@ class Env
      */
     public function rollback()
     {
-        file_put_contents($this->getPath(), $this->previous);
+        file_put_contents($this->getPath(), $this->previous, LOCK_EX);
 
         return $this;
     }
@@ -159,17 +170,17 @@ class Env
      */
     private function parseFile()
     {
-        $contents = file_get_contents($this->getPath());
+        $contents = (string) file_get_contents($this->getPath());
         $lines = new Collection(explode("\n", $contents));
         $result = new Collection();
 
         $lines->filter(function ($value) {
-            return $value;
+            return trim($value) !== '' && !str_starts_with(ltrim($value), '#');
         })->each(function ($value) use ($result) {
-            preg_match('/([a-zA-Z_-]+)\=(.+)/', $value, $regexResult);
-
-            array_shift($regexResult);
-            $result->push(new Collection($regexResult));
+            if (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\=(.*)$/', rtrim($value, "\r"), $regexResult)) {
+                array_shift($regexResult);
+                $result->push(new Collection($regexResult));
+            }
         });
 
         return $result;
@@ -186,10 +197,15 @@ class Env
      */
     public function replaceInFile($old, $new, $append = 0)
     {
-        $contents = $this->previous;
-        $replaceWith = preg_replace("~$old\n?~", "$new\n", $contents);
+        $contents = (string) file_get_contents($this->getPath());
+        $pattern = '~^' . preg_quote((string) $old, '~') . '\r?\n?~m';
+        $safeReplacement = str_replace(['\\', '$'], ['\\\\', '\\$'], (string) $new) . "\n";
+        $replaceWith = preg_replace($pattern, $safeReplacement, $contents, 1);
 
-        file_put_contents($this->getPath(), $replaceWith, $append);
+        if ($replaceWith !== null) {
+            file_put_contents($this->getPath(), $replaceWith, $append | LOCK_EX);
+            $this->previous = $replaceWith;
+        }
 
         return $this;
     }
